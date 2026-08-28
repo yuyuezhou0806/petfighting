@@ -7,6 +7,7 @@ import {
   Image,
   ImageBackground,
   type ImageSourcePropType,
+  Linking,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -25,7 +26,9 @@ import {
   createBattle,
   playRound,
   rollGear,
+  rollSkillDrop,
   rollTraits,
+  starterSkills,
   speciesCatalog,
   totalStats,
   type BattleMove,
@@ -33,6 +36,7 @@ import {
   type BattleState,
   type Gear,
   type GearSlot,
+  type PetSkill,
   type SpeciesId,
   type Trait,
 } from './src/game';
@@ -42,14 +46,20 @@ import {
   assetUrl,
   authenticate,
   claimCloudCheckIn,
+  deleteAccount,
   drawCloudEquipment,
   fetchGameState,
   logout as logoutApi,
+  playCloudBattleAction,
   restoreSession,
   runCloudAdventure,
   saveCloudPet,
+  setActiveCloudPet,
+  startCloudBattle,
   type AuthUser,
+  type CloudPet,
   type GameState,
+  type ServerBattleState,
 } from './src/api';
 
 const defaultCat = require('./assets/default-real-cat.png');
@@ -82,10 +92,13 @@ type IdentificationResult = {
 };
 
 type Pet = {
+  id?: string;
   name: string;
   species: string;
   element: Element;
   level: number;
+  experience: number;
+  nextLevelExperience: number;
   hp: number;
   attack: number;
   speciesId: SpeciesId;
@@ -93,6 +106,8 @@ type Pet = {
   breedName?: string;
   traits: Trait[];
   equipment: Partial<Record<GearSlot, Gear>>;
+  skills: PetSkill[];
+  equippedSkillIds: string[];
   image?: string;
 };
 
@@ -118,25 +133,43 @@ const initialPet: Pet = {
   species: '中华田园猫',
   element: '烈焰',
   level: 8,
+  experience: 42,
+  nextLevelExperience: 400,
   hp: 126,
   attack: 38,
   speciesId: 'cat',
   breedId: 'orange',
   breedName: '橘猫',
-  traits: [speciesCatalog.cat.traits[0], speciesCatalog.cat.traits[2], speciesCatalog.cat.traits[4]],
+  traits: rollTraits('cat', () => 0),
   equipment: {},
+  skills: starterSkills('cat'),
+  equippedSkillIds: starterSkills('cat').map((skill) => skill.id),
 };
 
 const enemyPet: BattlePet = {
   name: '影爪',
   level: 7,
   base: speciesCatalog.dog.base,
-  traits: [speciesCatalog.dog.traits[0], speciesCatalog.dog.traits[2], speciesCatalog.dog.traits[5]],
+  traits: rollTraits('dog', () => 0),
   equipment: {},
 };
 
 function asBattlePet(pet: Pet): BattlePet {
   return { name: pet.name, level: pet.level, base: breedBaseStats(pet.speciesId, pet.breedId), traits: pet.traits, equipment: pet.equipment };
+}
+
+function normalizePet(pet: CloudPet | Pet): Pet {
+  const skills = pet.skills?.length ? pet.skills : starterSkills(pet.speciesId);
+  return {
+    ...pet,
+    experience: pet.experience ?? 0,
+    nextLevelExperience: pet.nextLevelExperience ?? 120,
+    traits: pet.traits?.length === 3 ? pet.traits : rollTraits(pet.speciesId),
+    equipment: pet.equipment ?? {},
+    skills,
+    equippedSkillIds: pet.equippedSkillIds?.length ? pet.equippedSkillIds : skills.map((skill) => skill.id),
+    image: assetUrl(pet.image),
+  };
 }
 
 function elementId(element: Element): CardElement {
@@ -164,7 +197,10 @@ function cardDataFor(pet: Pet, rarity: CardRarity): CollectibleCardData {
     attributes: deriveCardAttributes(stats, pet.traits.length),
     energy: Math.max(1, Math.min(9, Math.ceil(pet.level / 3))),
     health: stats.hp,
-    abilities: [{ name: pet.traits[0]?.name ?? '陪伴本能', description: pet.traits[0]?.description ?? '与主人并肩时获得额外勇气。' }],
+    abilities: [{
+      name: pet.skills.find((skill) => pet.equippedSkillIds.includes(skill.id))?.name ?? pet.traits[0]?.name ?? '陪伴本能',
+      description: pet.skills.find((skill) => pet.equippedSkillIds.includes(skill.id))?.description ?? pet.traits[0]?.description ?? '与主人并肩时获得额外勇气。',
+    }],
   };
 }
 
@@ -191,7 +227,9 @@ export default function App() {
   const [selectedCardRarity, setSelectedCardRarity] = useState<CardRarity>('legendary');
   const [battleCardRarity, setBattleCardRarity] = useState<CardRarity>('legendary');
   const [cardPreviewState, setCardPreviewState] = useState<CardState>('idle');
-  const [battle, setBattle] = useState<BattleState>(() => createBattle(asBattlePet(initialPet), enemyPet));
+  const [battle, setBattle] = useState<BattleState | ServerBattleState>(() => createBattle(asBattlePet(initialPet), enemyPet));
+  const [pets, setPets] = useState<Pet[]>([initialPet]);
+  const [battleSubmitting, setBattleSubmitting] = useState(false);
   const [coins, setCoins] = useState(240);
   const [tickets, setTickets] = useState(3);
   const [energy, setEnergy] = useState(5);
@@ -219,8 +257,10 @@ export default function App() {
     setCheckedIn(state.player.checkedIn);
     setInventory(state.inventory);
     setOwnedCards(state.cards);
+    const cloudPets = (state.pets?.length ? state.pets : state.pet ? [state.pet] : []).map(normalizePet);
+    setPets(cloudPets);
     if (state.pet) {
-      const cloudPet: Pet = { ...state.pet, equipment: state.pet.equipment, image: assetUrl(state.pet.image) };
+      const cloudPet = normalizePet(state.pet);
       setPet(cloudPet);
       setBattle(createBattle(asBattlePet(cloudPet), enemyPet));
     }
@@ -275,12 +315,35 @@ export default function App() {
     setCloudMessage('已安全退出，当前页面会保留本机展示数据。');
   };
 
-  const syncPet = async (next: Pet) => {
+  const removeAccount = async () => {
+    try {
+      await deleteAccount();
+      setAuthUser(null);
+      setOwnedCards([]);
+      setPet(initialPet);
+      setPets([initialPet]);
+      setInventory([]);
+      setCloudMessage('账号、宠物、装备和上传图片已永久删除。');
+      setScreen('home');
+    } catch (error) {
+      setCloudMessage(error instanceof Error ? error.message : '账号删除失败，请稍后重试');
+    }
+  };
+
+  const confirmAccountRemoval = () => {
+    const message = '此操作会永久删除账号、云存档、宠物卡、装备和上传图片，无法恢复。';
+    if (typeof globalThis.confirm === 'function' && globalThis.confirm(message)) void removeAccount();
+  };
+
+  const syncPet = async (next: Pet, createNew = false) => {
     if (!authUser) return;
     try {
-      const result = await saveCloudPet(next);
+      const result = await saveCloudPet(next as Omit<CloudPet, 'id'> & { id?: string }, createNew);
       setOwnedCards(result.cards);
-      if (result.pet.image) setPet((current) => ({ ...current, image: assetUrl(result.pet.image) }));
+      const savedPet = normalizePet(result.pet);
+      setPet(savedPet);
+      setPets(result.pets.map(normalizePet));
+      setBattle(createBattle(asBattlePet(savedPet), enemyPet));
       setCloudMessage('宠物与初始白卡已保存到云端。');
     } catch (error) {
       setCloudMessage(error instanceof Error ? `云存档失败：${error.message}` : '云存档失败');
@@ -354,6 +417,8 @@ export default function App() {
       species: breed?.name ?? speciesCatalog[draftSpecies].name,
       element: elements[seed % elements.length],
       level: 1,
+      experience: 0,
+      nextLevelExperience: 120,
       hp: base.hp,
       attack: base.attack,
       speciesId: draftSpecies,
@@ -361,21 +426,77 @@ export default function App() {
       breedName: breed?.name,
       traits: rollTraits(draftSpecies),
       equipment: {},
+      skills: starterSkills(draftSpecies),
+      equippedSkillIds: starterSkills(draftSpecies).map((skill) => skill.id),
       image: outlinedImage,
     };
     setPet(next);
     setBattle(createBattle(asBattlePet(next), enemyPet));
-    await syncPet(next);
+    await syncPet(next, true);
     setScreen('pet');
     setIsProcessing(false);
   };
 
-  const resetBattle = () => {
-    setBattle(createBattle(asBattlePet(pet), enemyPet));
+  const resetBattle = async () => {
+    setRewardMessage('');
+    if (authUser) {
+      setBattleSubmitting(true);
+      try {
+        setBattle(await startCloudBattle());
+      } catch (error) {
+        setRewardMessage(error instanceof Error ? error.message : '服务器战斗创建失败');
+      } finally {
+        setBattleSubmitting(false);
+      }
+    } else {
+      setBattle(createBattle(asBattlePet(pet), enemyPet));
+    }
   };
 
-  const useBattleMove = (move: BattleMove) => {
-    setBattle((current) => playRound(current, move, chooseEnemyMove(current)));
+  const enterBattle = () => {
+    setScreen('battle');
+    void resetBattle();
+  };
+
+  const useBattleMove = async (move: BattleMove) => {
+    if (authUser && 'id' in battle && battle.id) {
+      if (battleSubmitting) return;
+      setBattleSubmitting(true);
+      try {
+        const result = await playCloudBattleAction(battle.id, move);
+        setBattle(result);
+        if (result.reward) {
+          const updatedPet = normalizePet(result.reward.pet);
+          setPet(updatedPet);
+          setPets((items) => items.map((item) => item.id === updatedPet.id ? updatedPet : item));
+          setCoins(result.reward.player.coins);
+          setRewardMessage(`${result.winner === 'player' ? '战斗胜利' : '完成训练'}：经验 +${result.reward.growth.xpGained}${result.reward.coins ? `，金币 +${result.reward.coins}` : ''}${result.reward.growth.levelsGained ? `，升到 Lv.${result.reward.growth.level}` : ''}`);
+        }
+      } catch (error) {
+        setRewardMessage(error instanceof Error ? error.message : '战斗行动失败');
+      } finally {
+        setBattleSubmitting(false);
+      }
+    } else {
+      setBattle((current) => playRound(current, move, chooseEnemyMove(current)));
+    }
+  };
+
+  const selectPet = async (next: Pet) => {
+    if (!authUser || !next.id) {
+      setPet(next);
+      setBattle(createBattle(asBattlePet(next), enemyPet));
+      return;
+    }
+    try {
+      const result = await setActiveCloudPet(next.id);
+      const activePet = normalizePet(result.pet);
+      setPet(activePet);
+      setBattle(createBattle(asBattlePet(activePet), enemyPet));
+      setCloudMessage(`${activePet.name} 已设为当前出战伙伴。`);
+    } catch (error) {
+      setCloudMessage(error instanceof Error ? error.message : '切换宠物失败');
+    }
   };
 
   const claimCheckIn = async () => {
@@ -427,6 +548,17 @@ export default function App() {
     setRewardMessage(`${gear.icon} ${gear.name} 已装备`);
   };
 
+  const equipSkill = (skill: PetSkill) => {
+    const equipped = pet.equippedSkillIds.includes(skill.id);
+    const equippedSkillIds = equipped
+      ? pet.equippedSkillIds.filter((id) => id !== skill.id)
+      : [...pet.equippedSkillIds, skill.id].slice(-3);
+    const next = { ...pet, equippedSkillIds };
+    setPet(next);
+    void syncPet(next);
+    setRewardMessage(equipped ? `${skill.name} 已卸下` : `${skill.name} 已装备到技能栏`);
+  };
+
   const explore = async (stage: (typeof adventureStages)[number]) => {
     if (energy < stage.energy) { setRewardMessage('冒险体力不足，明日会恢复。'); return; }
     if (authUser) {
@@ -435,7 +567,12 @@ export default function App() {
         setEnergy(result.player.energy);
         setCoins(result.player.coins);
         if (result.gear) setInventory((items) => [result.gear!, ...items]);
-        setRewardMessage(result.won && result.gear ? `冒险成功：金币 ×${result.coins}，获得 ${result.gear.icon} ${result.gear.name}` : '这次探索失败了，但没有损失装备。提升战力后再来吧！');
+        const updatedPet = normalizePet(result.pet);
+        setPet(updatedPet);
+        setPets((items) => items.map((item) => item.id === updatedPet.id ? updatedPet : item));
+        setRewardMessage(result.won
+          ? `冒险成功：金币 ×${result.coins}，经验 +${result.growth.xpGained}${result.growth.levelsGained ? `，升到 Lv.${result.growth.level}` : ''}${result.gear ? `，获得 ${result.gear.icon} ${result.gear.name}` : ''}${result.skill ? `，发现技能 ${result.skill.icon} ${result.skill.name}` : ''}`
+          : `探索未成功，但获得经验 +${result.growth.xpGained}。提升战力后再来吧！`);
       } catch (error) {
         setRewardMessage(error instanceof Error ? error.message : '冒险暂时无法开始');
       }
@@ -447,9 +584,11 @@ export default function App() {
     if (Math.random() <= winChance) {
       const rewardCoins = stage.energy * 60 + 20;
       const gear = rollGear(Math.random, stage.id === 'ruins' ? 0.05 : stage.id === 'market' ? 0.02 : 0);
+      const skill = rollSkillDrop(pet.speciesId, pet.skills.map((item) => item.id), stage.id === 'ruins' ? 0.35 : stage.id === 'market' ? 0.18 : 0);
       setCoins((value) => value + rewardCoins);
       setInventory((items) => [gear, ...items]);
-      setRewardMessage(`冒险成功：金币 ×${rewardCoins}，获得 ${gear.icon} ${gear.name}`);
+      if (skill) setPet((current) => ({ ...current, skills: [...current.skills, skill] }));
+      setRewardMessage(`冒险成功：金币 ×${rewardCoins}，获得 ${gear.icon} ${gear.name}${skill ? `，发现技能 ${skill.icon} ${skill.name}` : ''}`);
     } else {
       setRewardMessage('这次探索失败了，但没有损失装备。提升战力后再来吧！');
     }
@@ -478,6 +617,9 @@ export default function App() {
                   <View style={styles.accountRow}><Text style={styles.accountRowLabel}>云端收藏</Text><Text style={styles.accountRowValue}>{ownedCards.length} 张</Text></View>
                   {!!cloudMessage && <Text style={styles.cloudMessage}>{cloudMessage}</Text>}
                   <ActionButton label="退出当前账号" icon="log-out-outline" onPress={signOut} secondary full />
+                  <ActionButton label="永久删除账号与云存档" icon="trash-outline" onPress={confirmAccountRemoval} secondary full />
+                  <Pressable onPress={() => void Linking.openURL('https://petbattle.mapleai.top/privacy.html')}><Text style={styles.accountLegalLink}>隐私政策与数据说明</Text></Pressable>
+                  <Pressable onPress={() => void Linking.openURL('https://petbattle.mapleai.top/terms.html')}><Text style={styles.accountLegalLink}>用户条款与随机掉落说明</Text></Pressable>
                 </>
               ) : (
                 <>
@@ -609,6 +751,22 @@ export default function App() {
         <ImageBackground source={guildTable} resizeMode="cover" style={styles.archiveBackdrop}>
         <View style={styles.archiveLedger}>
         <Page eyebrow="WARM PAW BESTIARY" title="暖爪图鉴" subtitle="翻开皮革卡册，查看同一伙伴在不同工艺和稀有度下的收藏样貌。">
+          <View style={styles.petCollectionHeader}>
+            <View><Text style={styles.collectionKicker}>我的伙伴</Text><Text style={styles.collectionTitle}>{pets.length}/20 已收藏</Text></View>
+            <ActionButton label="制作新宠物卡" icon="add-circle-outline" onPress={() => setScreen('create')} secondary />
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.petSelectorRail}>
+            {pets.map((item) => {
+              const active = item.id ? item.id === pet.id : item.name === pet.name;
+              return (
+                <Pressable key={item.id ?? item.name} onPress={() => void selectPet(item)} style={[styles.petSelectorCard, active && styles.petSelectorCardActive]}>
+                  <View style={styles.petSelectorAvatar}>{item.image ? <Image source={{ uri: item.image }} style={styles.petSelectorImage} /> : <Text style={styles.petSelectorEmoji}>{speciesCatalog[item.speciesId].icon}</Text>}</View>
+                  <View style={{ flex: 1 }}><Text style={styles.petSelectorName}>{item.name}</Text><Text style={styles.petSelectorMeta}>Lv.{item.level} · {item.breedName ?? speciesCatalog[item.speciesId].name}</Text></View>
+                  {active && <Ionicons name="checkmark-circle" size={18} color={colors.mint} />}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
           <View style={styles.collectionHeader}>
             <View><Text style={styles.collectionKicker}>旅舍收藏 · 第一卷</Text><Text style={styles.collectionTitle}>{pet.name} · 五种工艺样张</Text><Text style={styles.collectionHint}>伙伴与构图保持一致，差异来自木材、金属、晶石和铭文工艺。</Text></View>
             <View style={styles.collectionCount}><Text style={styles.collectionCountValue}>05</Text><Text style={styles.collectionCountLabel}>已收录</Text></View>
@@ -627,23 +785,28 @@ export default function App() {
                 ['idle', '可出战'], ['exhausted', '能量不足'], ['damaged', '受伤'], ['healing', '治疗'], ['shielded', '护盾'], ['poisoned', '中毒'], ['silenced', '沉默'], ['defeated', '阵亡'],
               ] as [CardState, string][]).map(([state, label]) => <Pressable key={state} onPress={() => setCardPreviewState(state)} style={[styles.stateControl, cardPreviewState === state && styles.stateControlActive]}><Text style={[styles.stateControlText, cardPreviewState === state && styles.stateControlTextActive]}>{label}</Text></Pressable>)}</View>
               <View style={styles.levelLine}>
-                <View><Text style={styles.panelKicker}>本周成长</Text><Text style={styles.sectionTitle}>距离 Lv.{pet.level + 1} 还差 380 EXP</Text></View>
+                <View><Text style={styles.panelKicker}>本周成长</Text><Text style={styles.sectionTitle}>{pet.level >= 100 ? '已达到最高等级' : `距离 Lv.${pet.level + 1} 还差 ${Math.max(0, pet.nextLevelExperience - pet.experience)} EXP`}</Text></View>
                 <View style={styles.levelBadge}><Text style={styles.levelBadgeText}>Lv.{pet.level}</Text></View>
               </View>
-              <Progress value={62} color="#9A642F" />
+              <Progress value={pet.nextLevelExperience ? (pet.experience / pet.nextLevelExperience) * 100 : 100} color="#9A642F" />
               <View style={styles.statsGrid}>
                 <Stat icon="heart" value={petStats.hp} label="生命" color="#D8C08D" iconColor="#873C2D" />
                 <Stat icon="flash" value={petStats.attack} label="攻击" color="#CDA87D" iconColor="#813B26" />
                 <Stat icon="shield-half" value={petStats.defense} label="防御" color="#C3C1A4" iconColor="#425C56" />
                 <Stat icon="speedometer" value={petStats.speed} label="速度" color="#D1B996" iconColor="#68503A" />
               </View>
-              <Text style={styles.subsectionTitle}>随机种族天赋 · 3/3</Text>
+              <Text style={styles.subsectionTitle}>固有被动 · 3/3（物种 / 性格 / 羁绊）</Text>
               <View style={styles.traitList}>{pet.traits.map((trait, index) => <TraitCard key={trait.id} trait={trait} index={index} />)}</View>
+              <View style={styles.gearHeader}><Text style={styles.subsectionTitle}>物种技能 · {pet.equippedSkillIds.length}/3 已装备</Text><Pressable onPress={() => setScreen('adventure')}><Text style={styles.textLink}>冒险获取 →</Text></Pressable></View>
+              <View style={styles.inventoryList}>{pet.skills.map((skill) => {
+                const equipped = pet.equippedSkillIds.includes(skill.id);
+                return <Pressable key={skill.id} onPress={() => equipSkill(skill)} style={[styles.inventoryItem, equipped && styles.skillEquipped]}><Text style={styles.inventoryIcon}>{skill.icon}</Text><View style={styles.inventoryCopy}><Text style={styles.inventoryName}>{skill.name}</Text><Text style={styles.inventoryMeta}>{skill.rarity} · {equipped ? '已装备，点击卸下' : '点击装备'}</Text></View></Pressable>;
+              })}</View>
               <View style={styles.gearHeader}><Text style={styles.subsectionTitle}>装备栏</Text><Pressable onPress={() => setScreen('rewards')}><Text style={styles.textLink}>获取装备 →</Text></Pressable></View>
               <View style={styles.gearSlots}>{(['head', 'body', 'charm'] as GearSlot[]).map((slot) => <GearSlotCard key={slot} slot={slot} gear={pet.equipment[slot]} />)}</View>
               {!!inventory.length && <><Text style={styles.subsectionTitle}>背包</Text><View style={styles.inventoryList}>{inventory.slice(0, 4).map((gear, index) => <Pressable key={`${gear.id}-${index}`} onPress={() => equip(gear)} style={styles.inventoryItem}><Text style={styles.inventoryIcon}>{gear.icon}</Text><View style={styles.inventoryCopy}><Text style={styles.inventoryName}>{gear.name}</Text><Text style={styles.inventoryMeta}>{gear.rarity} · 点击装备</Text></View></Pressable>)}</View></>}
               <View style={styles.inlineButtons}>
-                <ActionButton label="开始对战" icon="flash" onPress={() => { resetBattle(); setScreen('battle'); }} />
+                <ActionButton label={battleSubmitting ? '正在连接服务器…' : '开始对战'} icon="flash" onPress={enterBattle} disabled={battleSubmitting} />
                 <ActionButton label="去冒险" icon="map" onPress={() => setScreen('adventure')} secondary />
               </View>
             </View>
@@ -681,7 +844,7 @@ export default function App() {
     if (screen === 'adventure') {
       const power = combatPower(asBattlePet(pet));
       return (
-        <Page eyebrow="ADVENTURE MAP" title="和它一起去冒险" subtitle="选择适合当前战力的地点，胜利后可获得金币与装备。失败不会丢失已有物品。">
+        <Page eyebrow="ADVENTURE MAP" title="和它一起去冒险" subtitle="胜利可获得金币、装备，并有机会领悟当前物种的专属技能。失败不会丢失已有物品。">
           <Wallet coins={coins} tickets={tickets} energy={energy} />
           {!!rewardMessage && <View style={styles.rewardToast}><Ionicons name="map" size={18} color={colors.peachDark} /><Text style={styles.rewardToastText}>{rewardMessage}</Text></View>}
           <View style={styles.powerBanner}><View><Text style={styles.rewardKicker}>CURRENT TEAM</Text><Text style={styles.powerTitle}>{pet.name} · 战力 {power}</Text></View><Text style={styles.powerSpecies}>{speciesCatalog[pet.speciesId].icon} {pet.breedName ?? speciesCatalog[pet.speciesId].name}</Text></View>
@@ -695,8 +858,17 @@ export default function App() {
 
     if (screen === 'battle') {
       const ended = !!battle.winner;
+      const fallbackSkills: PetSkill[] = [
+        { id: 'basic-quick', speciesId: pet.speciesId, name: '快速出击', description: '基础攻击', move: 'quick', energyCost: 0, rarity: '初始', icon: '🐾' },
+        { id: 'basic-power', speciesId: pet.speciesId, name: '蓄能猛击', description: '消耗 50 能量', move: 'power', energyCost: 50, rarity: '初始', icon: '⚡' },
+        { id: 'basic-guard', speciesId: pet.speciesId, name: '防守姿态', description: '伤害减半', move: 'guard', energyCost: 0, rarity: '初始', icon: '🛡️' },
+      ];
+      const battleSkills = pet.equippedSkillIds.map((id) => pet.skills.find((skill) => skill.id === id)).filter((skill): skill is PetSkill => Boolean(skill)).slice(0, 3);
+      for (const skill of fallbackSkills) if (battleSkills.length < 3 && !battleSkills.some((item) => item.move === skill.move)) battleSkills.push(skill);
+      for (const skill of fallbackSkills) if (battleSkills.length < 3 && !battleSkills.some((item) => item.id === skill.id)) battleSkills.push(skill);
       return (
-        <Page eyebrow="TACTICAL BATTLE" title="训练场" subtitle="速度决定先手，防御负责减伤；管理能量，在攻击、蓄力和格挡之间做选择。">
+        <Page eyebrow="TACTICAL BATTLE" title="训练场" subtitle={authUser ? '每个行动由服务器验证并结算；胜负都会获得经验，胜利还会获得金币。' : '游客训练在本机运行；登录后可获得服务器权威结算与成长奖励。'}>
+          {!!rewardMessage && <View style={styles.rewardToast}><Ionicons name="trophy" size={18} color={colors.peachDark} /><Text style={styles.rewardToastText}>{rewardMessage}</Text></View>}
           <View style={styles.rosterHeader}><View><Text style={styles.collectionKicker}>SELECT LOADOUT</Text><Text style={styles.rosterTitle}>选择出战收藏版本</Text></View><Text style={styles.rosterMeta}>版本不改变本场基础战斗逻辑</Text></View>
           <View style={styles.rosterCards}>
             {(['common', 'legendary'] as CardRarity[]).map((rarity) => <CollectiblePetCard key={rarity} data={cardDataFor(pet, rarity)} width={wide ? 154 : Math.min(146, (width - 54) / 2)} selected={battleCardRarity === rarity} draggable onPress={() => setBattleCardRarity(rarity)} testID={`battle-card-${rarity}`} />)}
@@ -711,15 +883,11 @@ export default function App() {
             <View style={styles.logBubble}><Ionicons name="chatbubble-ellipses" size={18} color={colors.lilac} /><Text style={styles.battleLog}>{battle.log.join('\n')}</Text></View>
             {ended ? (
               <View style={styles.inlineButtons}>
-                <ActionButton label="再来一局" icon="refresh" onPress={resetBattle} />
+                <ActionButton label={battleSubmitting ? '正在创建…' : '再来一局'} icon="refresh" onPress={() => void resetBattle()} disabled={battleSubmitting} />
                 <ActionButton label="返回宠物" icon="paw" onPress={() => setScreen('pet')} secondary />
               </View>
             ) : (
-              <View style={styles.skillRow}>
-                <Skill name="快速出击" meta="0 能量 · 获得 25" icon="paw" color="#FFF0E9" onPress={() => useBattleMove('quick')} />
-                <Skill name="蓄能猛击" meta={`50 能量 · 当前 ${battle.player.energy}`} icon="flash" color="#F1EBFF" onPress={() => useBattleMove('power')} disabled={battle.player.energy < 50} />
-                <Skill name="防守姿态" meta="伤害减半 · 获得 15" icon="shield" color="#E7F6F0" onPress={() => useBattleMove('guard')} />
-              </View>
+              <View style={styles.skillRow}>{battleSkills.map((skill, index) => <Skill key={skill.id} name={`${skill.icon} ${skill.name}`} meta={skill.move === 'power' ? `${skill.energyCost} 能量 · 当前 ${battle.player.energy}` : skill.move === 'guard' ? '伤害减半 · 获得 15' : '0 能量 · 获得 25'} icon={skill.move === 'power' ? 'flash' : skill.move === 'guard' ? 'shield' : 'paw'} color={index === 0 ? '#FFF0E9' : index === 1 ? '#F1EBFF' : '#E7F6F0'} onPress={() => void useBattleMove(skill.move)} disabled={battleSubmitting || battle.player.energy < skill.energyCost} />)}</View>
             )}
           </View>
         </Page>
@@ -777,14 +945,14 @@ export default function App() {
             <View style={styles.objectShelf}>
               <TableObject variant="chest" icon="gift" title="补给宝箱" subtitle={checkedIn ? '明日再来' : '有奖励可领取'} onPress={() => setScreen('rewards')} />
               <TableObject variant="scroll" icon="map" title="远行地图" subtitle={`${energy} 点体力可用`} onPress={() => setScreen('adventure')} />
-              <TableObject variant="portal" icon="flash" title="试炼之门" subtitle="进入策略对战" onPress={() => { resetBattle(); setScreen('battle'); }} />
+              <TableObject variant="portal" icon="flash" title="试炼之门" subtitle="进入策略对战" onPress={enterBattle} />
               <TableObject variant="banner" icon="people" title="宠友公会" subtitle="附近有 18 位伙伴" onPress={() => setScreen('social')} />
             </View>
           </View>
         </View>
       </ImageBackground>
     );
-  }, [screen, pet, draftName, draftImage, draftSpecies, draftBreed, identification, isIdentifying, isProcessing, processingError, selectedCardRarity, battleCardRarity, cardPreviewState, battle, coins, tickets, energy, checkedIn, inventory, rewardMessage, wide, width, authUser, authLoading, authMode, authUsername, authPassword, authDisplayName, authError, authSubmitting, cloudMessage, ownedCards]);
+  }, [screen, pet, pets, draftName, draftImage, draftSpecies, draftBreed, identification, isIdentifying, isProcessing, processingError, selectedCardRarity, battleCardRarity, cardPreviewState, battle, battleSubmitting, coins, tickets, energy, checkedIn, inventory, rewardMessage, wide, width, authUser, authLoading, authMode, authUsername, authPassword, authDisplayName, authError, authSubmitting, cloudMessage, ownedCards]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -871,7 +1039,8 @@ function Wallet({ coins, tickets, energy }: { coins: number; tickets: number; en
 
 function TraitCard({ trait, index }: { trait: Trait; index: number }) {
   const shades = ['#DEC99C', '#D4B98D', '#C7C3A2'];
-  return <View style={[styles.traitCard, { backgroundColor: shades[index % shades.length] }]}><View style={styles.traitNumber}><Text style={styles.traitNumberText}>0{index + 1}</Text></View><View style={styles.traitCopy}><Text style={styles.traitName}>{trait.name}</Text><Text style={styles.traitDescription}>{trait.description}</Text></View></View>;
+  const slotLabel = trait.slot === 'species' ? '物种' : trait.slot === 'personality' ? '性格' : trait.slot === 'bond' ? '羁绊' : `0${index + 1}`;
+  return <View style={[styles.traitCard, { backgroundColor: shades[index % shades.length] }]}><View style={styles.traitNumber}><Text style={styles.traitNumberText}>{slotLabel}</Text></View><View style={styles.traitCopy}><Text style={styles.traitName}>{trait.name}</Text><Text style={styles.traitDescription}>{trait.description}</Text></View></View>;
 }
 
 const slotName: Record<GearSlot, string> = { head: '头部', body: '身体', charm: '挂件' };
@@ -908,6 +1077,16 @@ const styles = StyleSheet.create({
   turnPill: { alignSelf: 'center', flexDirection: 'row', gap: 7, alignItems: 'center', backgroundColor: colors.white, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 16, marginBottom: -15, zIndex: 3, borderWidth: 1, borderColor: colors.line }, liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.mint }, turnText: { color: colors.ink, fontSize: 11, fontWeight: '900' }, arena: { minHeight: 390, borderRadius: 30, padding: 28, paddingTop: 40, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', overflow: 'hidden' }, fighter: { width: '38%', maxWidth: 280, alignItems: 'center' }, fighterTag: { color: '#3B8B6C', backgroundColor: colors.mintSoft, borderRadius: 11, paddingHorizontal: 9, paddingVertical: 4, fontSize: 9, fontWeight: '900' }, enemyTag: { color: colors.peachDark, backgroundColor: colors.peachSoft }, fighterOutline: { width: 155, height: 155, borderRadius: 50, padding: 5, marginVertical: 14, backgroundColor: '#F0C959', shadowColor: '#F0B733', shadowOpacity: 0.55, shadowRadius: 16, transform: [{ rotate: '2deg' }] }, fighterOutlineEnemy: { backgroundColor: '#91B8EF', shadowColor: '#568CD7', transform: [{ rotate: '-2deg' }] }, fighterImage: { width: '100%', height: '100%', borderRadius: 45, resizeMode: 'cover', borderWidth: 3, borderColor: colors.white }, fighterName: { fontSize: 20, fontWeight: '900', color: colors.ink, marginBottom: 10 }, hp: { color: colors.muted, fontSize: 10, fontWeight: '800', marginTop: 6 }, vsBadge: { width: 58, height: 58, borderRadius: 22, backgroundColor: colors.peach, alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-8deg' }], shadowColor: colors.peachDark, shadowOpacity: 0.25, shadowRadius: 10 }, vsText: { color: colors.white, fontWeight: '900', fontSize: 20 }, battleConsole: { backgroundColor: colors.white, borderRadius: 25, padding: 20, marginTop: 15, borderWidth: 1, borderColor: colors.line }, logBubble: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingBottom: 16 }, battleLog: { flex: 1, color: colors.ink, fontWeight: '800', fontSize: 12, lineHeight: 18, textAlign: 'center' }, skillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 11 }, skill: { flexGrow: 1, flexBasis: 200, minHeight: 80, borderRadius: 19, flexDirection: 'row', alignItems: 'center', padding: 13, gap: 11 }, skillIcon: { width: 46, height: 46, borderRadius: 16, backgroundColor: colors.white, alignItems: 'center', justifyContent: 'center' }, skillCopy: { flex: 1 }, skillName: { color: colors.ink, fontWeight: '900' }, skillMeta: { color: colors.muted, fontSize: 10, marginTop: 3 },
   nearbyStrip: { maxWidth: 680, width: '100%', alignSelf: 'center', backgroundColor: colors.peachSoft, borderRadius: 23, padding: 18, marginBottom: 17, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, nearbyTitle: { color: colors.ink, fontWeight: '900' }, avatarRow: { flexDirection: 'row', alignItems: 'center' }, nearbyAvatar: { width: 36, height: 36, borderRadius: 18, borderWidth: 2, borderColor: colors.white }, avatarOverlap: { marginLeft: -9 }, moreAvatar: { marginLeft: -9, backgroundColor: colors.peach, alignItems: 'center', justifyContent: 'center' }, moreAvatarText: { color: colors.white, fontSize: 9, fontWeight: '900' }, feed: { gap: 18, maxWidth: 680, width: '100%', alignSelf: 'center' }, post: { backgroundColor: colors.white, borderRadius: 25, padding: 16, borderWidth: 1, borderColor: colors.line }, postHeader: { flexDirection: 'row', gap: 10, alignItems: 'center' }, postAvatarImage: { width: 43, height: 43, borderRadius: 16, resizeMode: 'cover' }, postIdentity: { flex: 1 }, postName: { color: colors.ink, fontWeight: '900' }, postDistance: { color: colors.muted, fontSize: 10, marginTop: 2 }, postPhotoImage: { width: '100%', height: 330, borderRadius: 19, resizeMode: 'cover', marginTop: 13, backgroundColor: '#171319' }, postText: { color: colors.ink, lineHeight: 21, marginTop: 13 }, postActions: { flexDirection: 'row', gap: 23, marginTop: 14, paddingTop: 13, borderTopWidth: 1, borderTopColor: colors.line }, postAction: { color: colors.muted, fontSize: 12, fontWeight: '700' },
   archiveBackdrop: { width: '100%', minHeight: 1200, paddingVertical: 28, paddingHorizontal: 20, backgroundColor: '#25150D' }, archiveLedger: { width: '100%', maxWidth: 1220, alignSelf: 'center', backgroundColor: '#DDC99D', borderWidth: 12, borderTopColor: '#805037', borderLeftColor: '#68402E', borderRightColor: '#3A211A', borderBottomColor: '#2F1A14', shadowColor: '#100805', shadowOpacity: 0.75, shadowRadius: 13, shadowOffset: { width: 5, height: 10 } },
+  petCollectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 12 },
+  petSelectorRail: { gap: 10, paddingBottom: 18 },
+  petSelectorCard: { minWidth: 190, minHeight: 68, flexDirection: 'row', alignItems: 'center', gap: 10, padding: 9, borderRadius: 12, backgroundColor: '#CDB98E', borderWidth: 2, borderColor: '#947751' },
+  petSelectorCardActive: { backgroundColor: '#E8D9AD', borderColor: '#5B8B70' },
+  petSelectorAvatar: { width: 48, height: 48, borderRadius: 10, overflow: 'hidden', backgroundColor: '#F4E6BE', alignItems: 'center', justifyContent: 'center' },
+  petSelectorImage: { width: '100%', height: '100%', resizeMode: 'cover' },
+  petSelectorEmoji: { fontSize: 25 },
+  petSelectorName: { color: colors.ink, fontSize: 13, fontWeight: '900' },
+  petSelectorMeta: { color: colors.muted, fontSize: 9, marginTop: 3 },
+  skillEquipped: { backgroundColor: colors.mintSoft, borderColor: colors.mint },
   collectionHeader: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', borderTopWidth: 2, borderBottomWidth: 1, borderColor: '#745337', paddingVertical: 14, marginBottom: 18 },
   collectionKicker: { color: '#A46B2A', fontSize: 9, fontWeight: '900', letterSpacing: 1.8 },
   collectionTitle: { color: colors.ink, fontSize: 21, fontWeight: '900', marginTop: 4 },
@@ -961,6 +1140,7 @@ const styles = StyleSheet.create({
   authTabTextActive: { color: colors.ink, fontWeight: '900' },
   authAction: { marginTop: 22 },
   authFinePrint: { color: colors.muted, fontSize: 9, lineHeight: 15, marginTop: 13 },
+  accountLegalLink: { color: colors.muted, fontSize: 11, textAlign: 'center', textDecorationLine: 'underline', marginTop: 14 },
   accountRow: { minHeight: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTopWidth: 1, borderTopColor: colors.line },
   accountRowLabel: { color: colors.muted, fontSize: 11 },
   accountRowValue: { color: colors.ink, fontSize: 12, fontWeight: '900' },

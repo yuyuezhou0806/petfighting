@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
-import type { Gear, SpeciesId, Trait } from './game';
+import type { BattleMove, BattleState, Gear, PetSkill, SpeciesId, Trait } from './game';
 
 const TOKEN_KEY = 'pet-battle.session-token';
 const configuredBaseUrl = process.env.EXPO_PUBLIC_API_BASE_URL?.replace(/\/$/, '');
@@ -19,6 +19,8 @@ export type CloudPet = {
   species: string;
   element: '烈焰' | '潮汐' | '森林';
   level: number;
+  experience: number;
+  nextLevelExperience: number;
   hp: number;
   attack: number;
   speciesId: SpeciesId;
@@ -26,12 +28,34 @@ export type CloudPet = {
   breedName?: string;
   traits: Trait[];
   equipment: Record<string, Gear>;
+  skills: PetSkill[];
+  equippedSkillIds: string[];
   image?: string;
+};
+
+export type GrowthResult = {
+  xpGained: number;
+  levelsGained: number;
+  level: number;
+  experience: number;
+  nextLevelExperience: number;
+};
+
+export type ServerBattleState = BattleState & {
+  id: string;
+  reward?: {
+    coins: number;
+    growth: GrowthResult;
+    pet: CloudPet;
+    player: { coins: number; tickets: number; energy: number };
+  } | null;
 };
 
 export type GameState = {
   player: { coins: number; tickets: number; energy: number; checkedIn: boolean };
   pet: CloudPet | null;
+  pets: CloudPet[];
+  activePetId: string | null;
   cards: Array<{ id: string; petId: string; rarity: string; locked: boolean; acquiredAt: string }>;
   inventory: Gear[];
 };
@@ -92,14 +116,28 @@ export async function logout() {
   }
 }
 
+export async function deleteAccount() {
+  await request<void>('/api/auth/account', { method: 'DELETE' });
+  await storeToken(null);
+}
+
 export const fetchGameState = () => request<GameState>('/api/game/state');
 
-export async function saveCloudPet(pet: Omit<CloudPet, 'id'>) {
-  return request<{ pet: CloudPet; cards: GameState['cards'] }>('/api/game/pet', {
+export async function saveCloudPet(pet: Omit<CloudPet, 'id'> & { id?: string }, createNew = false) {
+  return request<{ pet: CloudPet; pets: CloudPet[]; activePetId: string; cards: GameState['cards'] }>('/api/game/pet', {
     method: 'PUT',
-    body: JSON.stringify(pet),
+    body: JSON.stringify({ ...pet, createNew }),
   });
 }
+
+export const setActiveCloudPet = (petId: string) => request<{ pet: CloudPet; activePetId: string }>(`/api/game/pets/${petId}/active`, { method: 'PATCH' });
+
+export const startCloudBattle = () => request<ServerBattleState>('/api/game/battle/start', { method: 'POST' });
+
+export const playCloudBattleAction = (battleId: string, move: BattleMove) => request<ServerBattleState>('/api/game/battle/action', {
+  method: 'POST',
+  body: JSON.stringify({ battleId, move }),
+});
 
 export const claimCloudCheckIn = () => request<{ message: string; player: GameState['player'] }>('/api/game/check-in', { method: 'POST' });
 
@@ -108,7 +146,10 @@ export const drawCloudEquipment = () => request<{ gear: Gear; player: Omit<GameS
 export const runCloudAdventure = (stageId: string) => request<{
   won: boolean;
   gear: Gear | null;
+  skill: PetSkill | null;
   coins: number;
   power: number;
+  growth: GrowthResult;
+  pet: CloudPet;
   player: Omit<GameState['player'], 'checkedIn'>;
 }>('/api/game/adventure', { method: 'POST', body: JSON.stringify({ stageId }) });

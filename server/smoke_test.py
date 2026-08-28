@@ -49,7 +49,15 @@ def main() -> None:
         }
         _, saved = request("/api/game/pet", "PUT", pet, token)
         assert saved["pet"]["name"] == "验证伙伴" and saved["cards"][0]["rarity"] == "common"
+        assert [trait["slot"] for trait in saved["pet"]["traits"]] == ["species", "personality", "bond"]
+        assert len(saved["pet"]["skills"]) == 1 and saved["pet"]["skills"][0]["speciesId"] == "cat"
         checks.append("pet-card")
+
+        second_pet = {**pet, "name": "第二伙伴", "species": "狗狗", "speciesId": "dog", "breedId": None, "breedName": None, "createNew": True}
+        _, second_saved = request("/api/game/pet", "PUT", second_pet, token)
+        assert len(second_saved["pets"]) == 2 and second_saved["activePetId"] == second_saved["pet"]["id"]
+        request(f'/api/game/pets/{saved["pet"]["id"]}/active', "PATCH", token=token)
+        checks.append("multi-pet")
 
         _, checkin = request("/api/game/check-in", "POST", {}, token)
         assert checkin["player"]["checkedIn"] is True
@@ -60,13 +68,23 @@ def main() -> None:
         checks.append("equipment")
 
         _, adventure = request("/api/game/adventure", "POST", {"stageId": "park"}, token)
-        assert adventure["player"]["energy"] == 4
+        assert adventure["player"]["energy"] == 4 and adventure["growth"]["xpGained"] > 0
         checks.append("adventure")
+
+        _, battle = request("/api/game/battle/start", "POST", {}, token)
+        for _ in range(30):
+            if battle.get("winner"):
+                break
+            move = "power" if battle["player"]["energy"] >= 50 else "quick"
+            _, battle = request("/api/game/battle/action", "POST", {"battleId": battle["id"], "move": move}, token)
+        assert battle.get("winner") and battle.get("reward") and battle["reward"]["growth"]["xpGained"] > 0
+        checks.append("server-battle")
     finally:
         if token:
             try:
-                request("/api/auth/logout", "POST", {}, token)
-                checks.append("logout")
+                request("/api/auth/account", "DELETE", token=token)
+                checks.append("account-delete")
+                token = None
             except Exception:
                 pass
         database_url = os.getenv("DATABASE_URL")

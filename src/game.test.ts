@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import petKnowledge from '../knowledge/pet-breeds.zh-CN.json';
-import { breedBaseStats, catBreedCatalog, chooseEnemyMove, combatPower, createBattle, playRound, rollGear, rollTraits, speciesCatalog, totalStats, type BattlePet } from './game';
+import { breedBaseStats, catBreedCatalog, chooseEnemyMove, combatPower, createBattle, playRound, rollGear, rollSkillDrop, rollTraits, speciesCatalog, starterSkills, totalStats, type BattlePet } from './game';
 
 const pet = (name = '团子'): BattlePet => ({
   name,
@@ -11,11 +11,20 @@ const pet = (name = '团子'): BattlePet => ({
 });
 
 describe('pet game rules', () => {
-  it('rolls three unique species traits', () => {
+  it('rolls one species, personality and bond passive', () => {
     const traits = rollTraits('dog', () => 0);
     expect(traits).toHaveLength(3);
     expect(new Set(traits.map((trait) => trait.id)).size).toBe(3);
-    expect(traits.every((trait) => trait.id.startsWith('dog-'))).toBe(true);
+    expect(traits.map((trait) => trait.slot)).toEqual(['species', 'personality', 'bond']);
+    expect(traits[0].id.startsWith('dog-')).toBe(true);
+  });
+
+  it('starts with a species skill and only drops unknown advanced skills', () => {
+    const starters = starterSkills('cat');
+    const dropped = rollSkillDrop('cat', starters.map((skill) => skill.id), 0.8, () => 0);
+    expect(starters.map((skill) => skill.rarity)).toEqual(['初始']);
+    expect(dropped?.rarity).not.toBe('初始');
+    expect(starters.some((skill) => skill.id === dropped?.id)).toBe(false);
   });
 
   it('applies a small cat breed tendency without changing species identity', () => {

@@ -17,6 +17,18 @@ export type Trait = {
   name: string;
   description: string;
   bonus: Partial<Stats>;
+  slot?: 'species' | 'personality' | 'bond';
+};
+
+export type PetSkill = {
+  id: string;
+  speciesId: SpeciesId;
+  name: string;
+  description: string;
+  move: BattleMove;
+  energyCost: number;
+  rarity: '初始' | '稀有' | '史诗';
+  icon: string;
 };
 
 export type PetBreed = {
@@ -126,6 +138,57 @@ export const speciesCatalog: Record<SpeciesId, { name: string; icon: string; bas
   },
 };
 
+const personalityPassives: Trait[] = [
+  { id: 'personality-brave', name: '勇敢好胜', description: '攻击 +5', bonus: { attack: 5 }, slot: 'personality' },
+  { id: 'personality-calm', name: '沉着冷静', description: '防御 +5', bonus: { defense: 5 }, slot: 'personality' },
+  { id: 'personality-curious', name: '好奇探索', description: '速度 +5', bonus: { speed: 5 }, slot: 'personality' },
+  { id: 'personality-clever', name: '聪敏机灵', description: '暴击率 +4%', bonus: { crit: 0.04 }, slot: 'personality' },
+  { id: 'personality-gentle', name: '温柔耐心', description: '生命 +14', bonus: { hp: 14 }, slot: 'personality' },
+  { id: 'personality-playful', name: '活泼贪玩', description: '速度 +3、闪避率 +2%', bonus: { speed: 3, dodge: 0.02 }, slot: 'personality' },
+];
+
+const bondPassives: Trait[] = [
+  { id: 'bond-trust', name: '无条件信任', description: '生命 +10、防御 +2', bonus: { hp: 10, defense: 2 }, slot: 'bond' },
+  { id: 'bond-guardian', name: '彼此守护', description: '防御 +4、攻击 +2', bonus: { defense: 4, attack: 2 }, slot: 'bond' },
+  { id: 'bond-adventure', name: '远行默契', description: '速度 +4', bonus: { speed: 4 }, slot: 'bond' },
+  { id: 'bond-heartbeat', name: '心跳共鸣', description: '暴击率 +3%、生命 +5', bonus: { crit: 0.03, hp: 5 }, slot: 'bond' },
+  { id: 'bond-home', name: '归家约定', description: '生命 +16', bonus: { hp: 16 }, slot: 'bond' },
+  { id: 'bond-instinct', name: '战斗默契', description: '攻击 +3、闪避率 +2%', bonus: { attack: 3, dodge: 0.02 }, slot: 'bond' },
+];
+
+export const speciesSkillCatalog: Record<SpeciesId, PetSkill[]> = {
+  cat: [
+    { id: 'cat-paw', speciesId: 'cat', name: '迅影连爪', description: '猫科专属的轻快连击。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🐾' },
+    { id: 'cat-moon', speciesId: 'cat', name: '月下扑袭', description: '积蓄力量后发动高暴发扑击。', move: 'power', energyCost: 50, rarity: '稀有', icon: '🌙' },
+    { id: 'cat-nine-lives', speciesId: 'cat', name: '九命架势', description: '蜷身卸力，降低本回合伤害。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🧶' },
+  ],
+  dog: [
+    { id: 'dog-charge', speciesId: 'dog', name: '忠勇冲锋', description: '犬科专属的正面冲击。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🦴' },
+    { id: 'dog-fang', speciesId: 'dog', name: '追猎獠牙', description: '锁定目标后发动强力咬合。', move: 'power', energyCost: 50, rarity: '稀有', icon: '⚡' },
+    { id: 'dog-guardian', speciesId: 'dog', name: '忠诚守护', description: '挺身护卫，降低本回合伤害。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🛡️' },
+  ],
+  bird: [
+    { id: 'bird-feather', speciesId: 'bird', name: '飞羽急袭', description: '鸟类专属的高速俯冲。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🪶' },
+    { id: 'bird-tempest', speciesId: 'bird', name: '风暴俯冲', description: '借助气流发动猛烈坠击。', move: 'power', energyCost: 50, rarity: '稀有', icon: '🌪️' },
+    { id: 'bird-wing', speciesId: 'bird', name: '羽翼屏障', description: '收拢羽翼抵挡来袭。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🪽' },
+  ],
+  rabbit: [
+    { id: 'rabbit-kick', speciesId: 'rabbit', name: '跃步蹬击', description: '兔类专属的灵巧蹬击。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🥕' },
+    { id: 'rabbit-comet', speciesId: 'rabbit', name: '彗星后蹬', description: '蓄力跃起后重击目标。', move: 'power', energyCost: 50, rarity: '稀有', icon: '☄️' },
+    { id: 'rabbit-burrow', speciesId: 'rabbit', name: '藏身洞穴', description: '借助地形避开猛烈攻击。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🕳️' },
+  ],
+  rodent: [
+    { id: 'rodent-nibble', speciesId: 'rodent', name: '灵牙速咬', description: '鼠类专属的快速啃咬。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🌰' },
+    { id: 'rodent-barrage', speciesId: 'rodent', name: '坚果连弹', description: '把囤积的能量一次释放。', move: 'power', energyCost: 50, rarity: '稀有', icon: '💥' },
+    { id: 'rodent-hide', speciesId: 'rodent', name: '颊囊护体', description: '缩起身体抵挡本回合伤害。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🐹' },
+  ],
+  reptile: [
+    { id: 'reptile-tail', speciesId: 'reptile', name: '鳞尾横扫', description: '爬宠专属的迅捷摆尾。', move: 'quick', energyCost: 0, rarity: '初始', icon: '🦎' },
+    { id: 'reptile-ambush', speciesId: 'reptile', name: '日蚀伏击', description: '潜伏蓄能后发动致命突袭。', move: 'power', energyCost: 50, rarity: '稀有', icon: '🌘' },
+    { id: 'reptile-scales', speciesId: 'reptile', name: '坚鳞壁垒', description: '以鳞甲抵挡本回合伤害。', move: 'guard', energyCost: 0, rarity: '史诗', icon: '🐉' },
+  ],
+};
+
 export const catBreedCatalog: PetBreed[] = [
   { id: 'lihua', name: '狸花猫', description: '灵活均衡', bonus: { speed: 2, defense: 1 } },
   { id: 'calico', name: '三花猫', description: '幸运敏锐', bonus: { crit: 0.01, dodge: 0.01 } },
@@ -170,13 +233,26 @@ export const adventureStages = [
 ];
 
 export function rollTraits(species: SpeciesId, random: () => number = Math.random): Trait[] {
-  const pool = [...speciesCatalog[species].traits];
-  const result: Trait[] = [];
-  while (result.length < 3) {
-    const index = Math.min(pool.length - 1, Math.floor(random() * pool.length));
-    result.push(pool.splice(index, 1)[0]);
-  }
-  return result;
+  const pick = (pool: Trait[]) => pool[Math.min(pool.length - 1, Math.floor(random() * pool.length))];
+  return [
+    { ...pick(speciesCatalog[species].traits), slot: 'species' },
+    { ...pick(personalityPassives), slot: 'personality' },
+    { ...pick(bondPassives), slot: 'bond' },
+  ];
+}
+
+export function starterSkills(species: SpeciesId): PetSkill[] {
+  return speciesSkillCatalog[species].filter((skill) => skill.rarity === '初始');
+}
+
+export function rollSkillDrop(species: SpeciesId, knownSkillIds: string[], rarityBoost = 0, random: () => number = Math.random): PetSkill | null {
+  if (random() > Math.min(0.8, 0.22 + rarityBoost)) return null;
+  const available = speciesSkillCatalog[species].filter((skill) => skill.rarity !== '初始' && !knownSkillIds.includes(skill.id));
+  if (!available.length) return null;
+  const rare = available.filter((skill) => skill.rarity === '稀有');
+  const epic = available.filter((skill) => skill.rarity === '史诗');
+  const pool = random() < 0.25 + rarityBoost ? (epic.length ? epic : available) : (rare.length ? rare : available);
+  return pool[Math.min(pool.length - 1, Math.floor(random() * pool.length))];
 }
 
 export function rollGear(random: () => number = Math.random, rarityBoost = 0): Gear {

@@ -4,10 +4,9 @@ server {
     server_name petbattle.mapleai.top;
     return 301 https://petbattle.mapleai.top$request_uri;
 }
-
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
     server_name petbattle.mapleai.top;
 
     root /var/www/paw-duel;
@@ -17,6 +16,12 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/petbattle.mapleai.top/privkey.pem;
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss image/svg+xml;
 
     location / {
         try_files $uri $uri/ /index.html;
@@ -36,6 +41,12 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         client_max_body_size 12m;
         proxy_read_timeout 90s;
+    }
+
+    location = /api/health {
+        proxy_pass http://127.0.0.1:8061/health;
+        proxy_set_header Host $host;
+        proxy_read_timeout 10s;
     }
 
     location ^~ /api/auth/ {
