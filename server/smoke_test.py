@@ -39,7 +39,7 @@ def main() -> None:
         checks.append("register")
 
         _, initial = request("/api/game/state", token=token)
-        assert initial["player"]["tickets"] == 3
+        assert initial["player"]["tickets"] == 3 and initial["player"]["onboardingStep"] == "create_pet"
         checks.append("state")
 
         pet = {
@@ -51,6 +51,7 @@ def main() -> None:
         assert saved["pet"]["name"] == "验证伙伴" and saved["cards"][0]["rarity"] == "common"
         assert [trait["slot"] for trait in saved["pet"]["traits"]] == ["species", "personality", "bond"]
         assert len(saved["pet"]["skills"]) == 1 and saved["pet"]["skills"][0]["speciesId"] == "cat"
+        assert saved["onboardingStep"] == "first_adventure"
         checks.append("pet-card")
 
         second_pet = {**pet, "name": "第二伙伴", "species": "狗狗", "speciesId": "dog", "breedId": None, "breedName": None, "createNew": True}
@@ -68,8 +69,17 @@ def main() -> None:
         checks.append("equipment")
 
         _, adventure = request("/api/game/adventure", "POST", {"stageId": "park"}, token)
-        assert adventure["player"]["energy"] == 4 and adventure["growth"]["xpGained"] > 0
+        assert adventure["won"] and adventure["gear"] and adventure["growth"]["xpGained"] > 0
+        assert adventure["player"]["energy"] == 4 and adventure["player"]["onboardingStep"] == "equip_reward"
         checks.append("adventure")
+
+        equipped_pet = {
+            **adventure["pet"],
+            "equipment": {adventure["gear"]["slot"]: adventure["gear"]},
+        }
+        _, equipped = request("/api/game/pet", "PUT", equipped_pet, token)
+        assert equipped["onboardingStep"] == "first_battle"
+        checks.append("onboarding-equip")
 
         _, battle = request("/api/game/battle/start", "POST", {}, token)
         for _ in range(30):
@@ -78,6 +88,7 @@ def main() -> None:
             move = "power" if battle["player"]["energy"] >= 50 else "quick"
             _, battle = request("/api/game/battle/action", "POST", {"battleId": battle["id"], "move": move}, token)
         assert battle.get("winner") and battle.get("reward") and battle["reward"]["growth"]["xpGained"] > 0
+        assert battle["reward"]["player"]["onboardingStep"] == "complete"
         checks.append("server-battle")
     finally:
         if token:

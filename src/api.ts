@@ -41,18 +41,20 @@ export type GrowthResult = {
   nextLevelExperience: number;
 };
 
+export type OnboardingStep = 'create_pet' | 'first_adventure' | 'equip_reward' | 'first_battle' | 'complete';
+
 export type ServerBattleState = BattleState & {
   id: string;
   reward?: {
     coins: number;
     growth: GrowthResult;
     pet: CloudPet;
-    player: { coins: number; tickets: number; energy: number };
+    player: { coins: number; tickets: number; energy: number; onboardingStep: OnboardingStep };
   } | null;
 };
 
 export type GameState = {
-  player: { coins: number; tickets: number; energy: number; checkedIn: boolean };
+  player: { coins: number; tickets: number; energy: number; checkedIn: boolean; onboardingStep: OnboardingStep };
   pet: CloudPet | null;
   pets: CloudPet[];
   activePetId: string | null;
@@ -124,7 +126,7 @@ export async function deleteAccount() {
 export const fetchGameState = () => request<GameState>('/api/game/state');
 
 export async function saveCloudPet(pet: Omit<CloudPet, 'id'> & { id?: string }, createNew = false) {
-  return request<{ pet: CloudPet; pets: CloudPet[]; activePetId: string; cards: GameState['cards'] }>('/api/game/pet', {
+  return request<{ pet: CloudPet; pets: CloudPet[]; activePetId: string; cards: GameState['cards']; onboardingStep: OnboardingStep }>('/api/game/pet', {
     method: 'PUT',
     body: JSON.stringify({ ...pet, createNew }),
   });

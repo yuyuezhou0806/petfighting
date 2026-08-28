@@ -59,6 +59,7 @@ import {
   type AuthUser,
   type CloudPet,
   type GameState,
+  type OnboardingStep,
   type ServerBattleState,
 } from './src/api';
 
@@ -246,6 +247,7 @@ export default function App() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [cloudMessage, setCloudMessage] = useState('');
   const [ownedCards, setOwnedCards] = useState<GameState['cards']>([]);
+  const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>('complete');
   const scrollRef = useRef<ScrollView>(null);
   const { width } = useWindowDimensions();
   const wide = width >= 840;
@@ -255,6 +257,7 @@ export default function App() {
     setTickets(state.player.tickets);
     setEnergy(state.player.energy);
     setCheckedIn(state.player.checkedIn);
+    setOnboardingStep(state.player.onboardingStep);
     setInventory(state.inventory);
     setOwnedCards(state.cards);
     const cloudPets = (state.pets?.length ? state.pets : state.pet ? [state.pet] : []).map(normalizePet);
@@ -275,7 +278,10 @@ export default function App() {
       if (user) {
         try {
           const state = await fetchGameState();
-          if (active) applyCloudState(state);
+          if (active) {
+            applyCloudState(state);
+            if (!state.pet) setScreen('create');
+          }
         } catch (error) {
           if (active) setCloudMessage(error instanceof Error ? error.message : '云存档读取失败');
         }
@@ -300,6 +306,7 @@ export default function App() {
       const state = await fetchGameState();
       applyCloudState(state);
       setCloudMessage(authMode === 'register' ? '账号创建成功，云存档已开启。' : '登录成功，已读取云存档。');
+      if (!state.pet) setScreen('create');
       setAuthPassword('');
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : '登录失败，请稍后重试');
@@ -312,6 +319,8 @@ export default function App() {
     await logoutApi();
     setAuthUser(null);
     setOwnedCards([]);
+    setOnboardingStep('complete');
+    setPets([initialPet]);
     setCloudMessage('已安全退出，当前页面会保留本机展示数据。');
   };
 
@@ -323,6 +332,7 @@ export default function App() {
       setPet(initialPet);
       setPets([initialPet]);
       setInventory([]);
+      setOnboardingStep('complete');
       setCloudMessage('账号、宠物、装备和上传图片已永久删除。');
       setScreen('home');
     } catch (error) {
@@ -336,17 +346,20 @@ export default function App() {
   };
 
   const syncPet = async (next: Pet, createNew = false) => {
-    if (!authUser) return;
+    if (!authUser) return true;
     try {
       const result = await saveCloudPet(next as Omit<CloudPet, 'id'> & { id?: string }, createNew);
       setOwnedCards(result.cards);
       const savedPet = normalizePet(result.pet);
       setPet(savedPet);
       setPets(result.pets.map(normalizePet));
+      setOnboardingStep(result.onboardingStep);
       setBattle(createBattle(asBattlePet(savedPet), enemyPet));
       setCloudMessage('宠物与初始白卡已保存到云端。');
+      return true;
     } catch (error) {
       setCloudMessage(error instanceof Error ? `云存档失败：${error.message}` : '云存档失败');
+      return false;
     }
   };
 
@@ -432,7 +445,12 @@ export default function App() {
     };
     setPet(next);
     setBattle(createBattle(asBattlePet(next), enemyPet));
-    await syncPet(next, true);
+    const saved = await syncPet(next, true);
+    if (!saved) {
+      setProcessingError('卡牌已经生成，但云存档保存失败，请检查网络后重试。');
+      setIsProcessing(false);
+      return;
+    }
     setScreen('pet');
     setIsProcessing(false);
   };
@@ -470,6 +488,7 @@ export default function App() {
           setPet(updatedPet);
           setPets((items) => items.map((item) => item.id === updatedPet.id ? updatedPet : item));
           setCoins(result.reward.player.coins);
+          setOnboardingStep(result.reward.player.onboardingStep);
           setRewardMessage(`${result.winner === 'player' ? '战斗胜利' : '完成训练'}：经验 +${result.reward.growth.xpGained}${result.reward.coins ? `，金币 +${result.reward.coins}` : ''}${result.reward.growth.levelsGained ? `，升到 Lv.${result.reward.growth.level}` : ''}`);
         }
       } catch (error) {
@@ -566,6 +585,7 @@ export default function App() {
         const result = await runCloudAdventure(stage.id);
         setEnergy(result.player.energy);
         setCoins(result.player.coins);
+        setOnboardingStep(result.player.onboardingStep);
         if (result.gear) setInventory((items) => [result.gear!, ...items]);
         const updatedPet = normalizePet(result.pet);
         setPet(updatedPet);
@@ -595,6 +615,21 @@ export default function App() {
   };
 
   const page = useMemo(() => {
+    if (authUser && !pets.length && screen !== 'account' && screen !== 'create') {
+      return (
+        <View style={styles.emptyJourneyPage}>
+          <Page eyebrow="FIRST COMPANION" title="旅舍正在等你的第一位伙伴" subtitle="先拍摄或上传一张宠物照片，生成初始白卡后才能开始冒险和训练。">
+            <View style={styles.emptyJourney}>
+              <Text style={styles.emptyJourneyIcon}>📷</Text>
+              <Text style={styles.emptyJourneyTitle}>创建第一张真实宠物卡</Text>
+              <Text style={styles.emptyJourneyBody}>没有 AI 识别服务时也可以手动确认物种和品种，主体描边及白卡生成仍可正常完成。</Text>
+              <ActionButton label="拍摄我的宠物" icon="camera" onPress={() => setScreen('create')} />
+            </View>
+          </Page>
+        </View>
+      );
+    }
+
     if (screen === 'account') {
       return (
         <Page eyebrow="PLAYER ID" title={authUser ? `欢迎回来，${authUser.displayName}` : '登录后，宠物会一直在'} subtitle="账号用于保存宠物卡、装备和每日奖励；手机与电脑登录同一账号即可继续。">
@@ -952,17 +987,49 @@ export default function App() {
         </View>
       </ImageBackground>
     );
-  }, [screen, pet, pets, draftName, draftImage, draftSpecies, draftBreed, identification, isIdentifying, isProcessing, processingError, selectedCardRarity, battleCardRarity, cardPreviewState, battle, battleSubmitting, coins, tickets, energy, checkedIn, inventory, rewardMessage, wide, width, authUser, authLoading, authMode, authUsername, authPassword, authDisplayName, authError, authSubmitting, cloudMessage, ownedCards]);
+  }, [screen, pet, pets, draftName, draftImage, draftSpecies, draftBreed, identification, isIdentifying, isProcessing, processingError, selectedCardRarity, battleCardRarity, cardPreviewState, battle, battleSubmitting, coins, tickets, energy, checkedIn, inventory, rewardMessage, wide, width, authUser, authLoading, authMode, authUsername, authPassword, authDisplayName, authError, authSubmitting, cloudMessage, ownedCards, onboardingStep]);
 
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="dark" />
       <View style={styles.shell}>
         <Header screen={screen} setScreen={setScreen} wide={wide} user={authUser} />
-        <ScrollView ref={scrollRef} contentContainerStyle={[styles.scroll, screen === 'home' && styles.homeScroll]}>{page}</ScrollView>
+        <ScrollView ref={scrollRef} contentContainerStyle={[styles.scroll, screen === 'home' && styles.homeScroll]}>
+          {!!authUser && onboardingStep !== 'complete' && (
+            <OnboardingGuide step={onboardingStep} onNavigate={setScreen} />
+          )}
+          {page}
+        </ScrollView>
         {!wide && <MobileNav screen={screen} setScreen={setScreen} />}
       </View>
     </SafeAreaView>
+  );
+}
+
+const onboardingContent: Record<Exclude<OnboardingStep, 'complete'>, { title: string; body: string; action: string; screen: Screen; icon: keyof typeof Ionicons.glyphMap }> = {
+  create_pet: { title: '第 1 步 · 召唤真实伙伴', body: '拍摄宠物，确认物种和品种，生成它的初始白卡。', action: '去创建宠物', screen: 'create', icon: 'camera' },
+  first_adventure: { title: '第 2 步 · 完成首次冒险', body: '前往晨光公园。首次冒险必定成功，并获得第一件装备。', action: '前往晨光公园', screen: 'adventure', icon: 'map' },
+  equip_reward: { title: '第 3 步 · 穿上冒险装备', body: '打开宠物图鉴，在背包中点击刚获得的装备。', action: '打开宠物图鉴', screen: 'pet', icon: 'paw' },
+  first_battle: { title: '第 4 步 · 完成首次训练', body: '带着强化后的伙伴进入试炼之门，学习能量与技能操作。', action: '进入训练场', screen: 'battle', icon: 'flash' },
+};
+
+function OnboardingGuide({ step, onNavigate }: { step: Exclude<OnboardingStep, 'complete'>; onNavigate: (screen: Screen) => void }) {
+  const content = onboardingContent[step];
+  const stepIndex = ['create_pet', 'first_adventure', 'equip_reward', 'first_battle'].indexOf(step);
+  return (
+    <View style={styles.onboardingGuide}>
+      <View style={styles.onboardingSeal}><Ionicons name="compass" size={21} color="#FFE9B3" /></View>
+      <View style={styles.onboardingCopy}>
+        <Text style={styles.onboardingKicker}>旅舍入门 · {stepIndex + 1}/4</Text>
+        <Text style={styles.onboardingTitle}>{content.title}</Text>
+        <Text style={styles.onboardingBody}>{content.body}</Text>
+        <View style={styles.onboardingDots}>{[0, 1, 2, 3].map((index) => <View key={index} style={[styles.onboardingDot, index <= stepIndex && styles.onboardingDotActive]} />)}</View>
+      </View>
+      <Pressable onPress={() => onNavigate(content.screen)} style={({ pressed }) => [styles.onboardingAction, pressed && styles.onboardingActionPressed]}>
+        <Ionicons name={content.icon} size={16} color="#3A2617" />
+        <Text style={styles.onboardingActionText}>{content.action}</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -1063,6 +1130,12 @@ function SocialPost({ name, distance, image, text, likes }: { name: string; dist
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#20130C' }, shell: { flex: 1, backgroundColor: colors.cream }, scroll: { paddingBottom: 104 }, row: { flexDirection: 'row' },
+  onboardingGuide: { width: '100%', maxWidth: 1100, alignSelf: 'center', marginTop: 18, paddingHorizontal: 18, paddingVertical: 14, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 13, backgroundColor: '#4A2C1B', borderWidth: 3, borderTopColor: '#A86F3D', borderLeftColor: '#865334', borderRightColor: '#2B160E', borderBottomColor: '#241108', shadowColor: '#160A05', shadowOpacity: 0.45, shadowRadius: 0, shadowOffset: { width: 0, height: 5 } },
+  onboardingSeal: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#79502B', borderWidth: 2, borderTopColor: '#D4A65E', borderLeftColor: '#B88445', borderRightColor: '#3C2515', borderBottomColor: '#312013', alignItems: 'center', justifyContent: 'center' },
+  onboardingCopy: { flex: 1, minWidth: 210 }, onboardingKicker: { color: '#D5A764', fontSize: 8, fontWeight: '900', letterSpacing: 1.4 }, onboardingTitle: { color: '#FFE7B4', fontSize: 15, fontWeight: '900', marginTop: 3 }, onboardingBody: { color: '#D4BE99', fontSize: 10, lineHeight: 15, marginTop: 3 },
+  onboardingDots: { flexDirection: 'row', gap: 5, marginTop: 8 }, onboardingDot: { width: 24, height: 3, backgroundColor: '#6A5038' }, onboardingDotActive: { backgroundColor: '#E1A955' },
+  onboardingAction: { minHeight: 42, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, backgroundColor: '#D6B36D', borderWidth: 2, borderTopColor: '#F1D493', borderLeftColor: '#E3C17B', borderRightColor: '#76552D', borderBottomColor: '#624421', shadowColor: '#1E0E07', shadowOpacity: 0.6, shadowOffset: { width: 0, height: 3 } }, onboardingActionPressed: { transform: [{ translateY: 3 }], shadowOffset: { width: 0, height: 0 } }, onboardingActionText: { color: '#3A2617', fontSize: 11, fontWeight: '900' },
+  emptyJourneyPage: { width: '100%', minHeight: 720, backgroundColor: colors.cream }, emptyJourney: { maxWidth: 560, width: '100%', alignSelf: 'center', alignItems: 'center', padding: 28, backgroundColor: '#E1C993', borderWidth: 7, borderTopColor: '#8A5735', borderLeftColor: '#71452D', borderRightColor: '#3C2117', borderBottomColor: '#301A12' }, emptyJourneyIcon: { fontSize: 44 }, emptyJourneyTitle: { color: '#442A1B', fontSize: 20, fontWeight: '900', marginTop: 11 }, emptyJourneyBody: { color: '#70553D', fontSize: 12, lineHeight: 20, textAlign: 'center', marginTop: 7, marginBottom: 18 },
   header: { height: 70, paddingHorizontal: 24, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#2B190F', borderBottomWidth: 3, borderBottomColor: '#8D6534', shadowColor: '#120906', shadowOpacity: 0.7, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, zIndex: 20 },
   brandWrap: { flexDirection: 'row', alignItems: 'center', gap: 9 }, brandMark: { width: 34, height: 34, borderRadius: 7, backgroundColor: '#8D4E2D', borderWidth: 2, borderColor: '#C99A58', alignItems: 'center', justifyContent: 'center', transform: [{ rotate: '-4deg' }] }, brand: { fontSize: 19, fontWeight: '900', color: '#F4DCA7', letterSpacing: 0.8, fontFamily: 'serif' }, brandBolt: { color: '#E2A64E' },
   desktopNav: { flexDirection: 'row', gap: 5 }, navItem: { paddingHorizontal: 13, paddingVertical: 9, borderRadius: 5, borderWidth: 1, borderColor: '#604329', backgroundColor: '#3B2518', flexDirection: 'row', alignItems: 'center', gap: 6 }, navActive: { backgroundColor: '#6A3E25', borderColor: '#C58A46', transform: [{ translateY: 2 }] }, navPressed: { transform: [{ translateY: 3 }] }, navText: { color: '#C9AF89', fontWeight: '800', fontSize: 12 }, navTextActive: { color: '#FFE5AE' },

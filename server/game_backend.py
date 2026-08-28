@@ -260,10 +260,12 @@ CREATE TABLE IF NOT EXISTS player_state (
     energy INTEGER NOT NULL DEFAULT 5 CHECK (energy >= 0),
     energy_refreshed_on DATE NOT NULL DEFAULT CURRENT_DATE,
     active_pet_id UUID,
+    onboarding_step VARCHAR(32) NOT NULL DEFAULT 'create_pet',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE player_state ADD COLUMN IF NOT EXISTS energy_refreshed_on DATE NOT NULL DEFAULT CURRENT_DATE;
 ALTER TABLE player_state ADD COLUMN IF NOT EXISTS active_pet_id UUID;
+ALTER TABLE player_state ADD COLUMN IF NOT EXISTS onboarding_step VARCHAR(32) NOT NULL DEFAULT 'create_pet';
 
 CREATE TABLE IF NOT EXISTS pets (
     id UUID PRIMARY KEY,
@@ -293,6 +295,10 @@ CREATE INDEX IF NOT EXISTS pets_user_id_idx ON pets(user_id);
 UPDATE player_state state SET active_pet_id = (
     SELECT pet.id FROM pets pet WHERE pet.user_id = state.user_id ORDER BY pet.updated_at DESC LIMIT 1
 ) WHERE state.active_pet_id IS NULL;
+UPDATE player_state state SET onboarding_step = 'first_adventure'
+WHERE state.onboarding_step = 'create_pet' AND EXISTS (
+    SELECT 1 FROM pets pet WHERE pet.user_id = state.user_id
+);
 
 CREATE TABLE IF NOT EXISTS cards (
     id UUID PRIMARY KEY,
@@ -588,7 +594,10 @@ def load_game_state(user_id: str) -> dict[str, Any]:
         inventory = conn.execute("SELECT gear_data FROM inventory WHERE user_id = %s ORDER BY acquired_at DESC", (user_id,)).fetchall()
         checked_in = bool(conn.execute("SELECT 1 FROM checkins WHERE user_id = %s AND checkin_date = %s", (user_id, today)).fetchone())
     return {
-        "player": {"coins": state["coins"], "tickets": state["tickets"], "energy": state["energy"], "checkedIn": checked_in},
+        "player": {
+            "coins": state["coins"], "tickets": state["tickets"], "energy": state["energy"],
+            "checkedIn": checked_in, "onboardingStep": state["onboarding_step"],
+        },
         "pet": pet_to_public(pet),
         "pets": [pet_to_public(item) for item in pets],
         "activePetId": str(pet["id"]) if pet else None,
@@ -605,7 +614,7 @@ def game_state(context: AuthContext = Depends(auth_context)):
 @router.put("/game/pet")
 def save_pet(body: PetPayload, context: AuthContext = Depends(auth_context)):
     with connect() as conn:
-        player_state = conn.execute("SELECT active_pet_id FROM player_state WHERE user_id=%s FOR UPDATE", (context.user_id,)).fetchone()
+        player_state = conn.execute("SELECT active_pet_id, onboarding_step FROM player_state WHERE user_id=%s FOR UPDATE", (context.user_id,)).fetchone()
         current = None
         if body.id:
             current = conn.execute("SELECT * FROM pets WHERE id=%s AND user_id=%s", (body.id, context.user_id)).fetchone()
@@ -671,9 +680,20 @@ def save_pet(body: PetPayload, context: AuthContext = Depends(auth_context)):
             "INSERT INTO cards (id, user_id, pet_id, rarity) VALUES (%s, %s, %s, 'common') ON CONFLICT (user_id, pet_id, rarity) DO NOTHING",
             (uuid.uuid4(), context.user_id, pet_id),
         )
-        conn.execute("UPDATE player_state SET active_pet_id=%s, updated_at=NOW() WHERE user_id=%s", (pet_id, context.user_id))
+        onboarding_step = player_state["onboarding_step"] if player_state else "create_pet"
+        if onboarding_step == "create_pet":
+            onboarding_step = "first_adventure"
+        elif onboarding_step == "equip_reward" and equipment:
+            onboarding_step = "first_battle"
+        conn.execute(
+            "UPDATE player_state SET active_pet_id=%s, onboarding_step=%s, updated_at=NOW() WHERE user_id=%s",
+            (pet_id, onboarding_step, context.user_id),
+        )
     state = load_game_state(context.user_id)
-    return {"pet": pet_to_public(pet), "pets": state["pets"], "activePetId": state["activePetId"], "cards": state["cards"]}
+    return {
+        "pet": pet_to_public(pet), "pets": state["pets"], "activePetId": state["activePetId"],
+        "cards": state["cards"], "onboardingStep": state["player"]["onboardingStep"],
+    }
 
 
 @router.patch("/game/pets/{pet_id}/active")
@@ -700,7 +720,13 @@ def check_in(context: AuthContext = Depends(auth_context)):
             "UPDATE player_state SET coins = coins + 120, tickets = tickets + 1, updated_at=NOW() WHERE user_id=%s RETURNING *",
             (context.user_id,),
         ).fetchone()
-    return {"message": "签到成功：金币 ×120、装备券 ×1", "player": {"coins": state["coins"], "tickets": state["tickets"], "energy": state["energy"], "checkedIn": True}}
+    return {
+        "message": "签到成功：金币 ×120、装备券 ×1",
+        "player": {
+            "coins": state["coins"], "tickets": state["tickets"], "energy": state["energy"],
+            "checkedIn": True, "onboardingStep": state["onboarding_step"],
+        },
+    }
 
 
 @router.post("/game/equipment/draw")
@@ -715,7 +741,13 @@ def equipment_draw(context: AuthContext = Depends(auth_context)):
             raise HTTPException(409, "装备券不足")
         player = conn.execute("UPDATE player_state SET tickets=tickets-1, updated_at=NOW() WHERE user_id=%s RETURNING *", (context.user_id,)).fetchone()
         conn.execute("INSERT INTO inventory (id, user_id, gear_id, gear_data) VALUES (%s, %s, %s, %s::jsonb)", (uuid.uuid4(), context.user_id, gear["id"], json.dumps(gear, ensure_ascii=False)))
-    return {"gear": gear, "player": {"coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"]}}
+    return {
+        "gear": gear,
+        "player": {
+            "coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"],
+            "onboardingStep": player["onboarding_step"],
+        },
+    }
 
 
 @router.post("/game/adventure")
@@ -738,7 +770,8 @@ def adventure(body: AdventurePayload, context: AuthContext = Depends(auth_contex
         fighter = fighter_from_pet(pet)
         power = round(fighter["maxHp"] * 0.42 + fighter["attack"] * 2.1 + fighter["defense"] * 1.6 + fighter["speed"] * 1.1 + (fighter["crit"] + fighter["dodge"]) * 100)
         win_chance = max(0.25, min(0.95, 0.58 + (power - stage["power"]) / 180))
-        won = secrets.randbelow(10000) / 10000 <= win_chance
+        first_adventure = player["onboarding_step"] == "first_adventure"
+        won = first_adventure or secrets.randbelow(10000) / 10000 <= win_chance
         gear = None
         skill = None
         coins = stage["coins"] if won else 0
@@ -762,9 +795,11 @@ def adventure(body: AdventurePayload, context: AuthContext = Depends(auth_contex
                 known_skills = [*known_skills, skill]
                 conn.execute("UPDATE pets SET skills=%s::jsonb, updated_at=NOW() WHERE id=%s", (json.dumps(known_skills, ensure_ascii=False), pet["id"]))
         growth = grant_pet_experience(conn, pet["id"], stage["xp"] if won else max(5, stage["xp"] // 5))
+        next_onboarding_step = "equip_reward" if first_adventure else player["onboarding_step"]
         player = conn.execute(
-            "UPDATE player_state SET energy=energy-%s, coins=coins+%s, updated_at=NOW() WHERE user_id=%s RETURNING *",
-            (stage["energy"], coins, context.user_id),
+            """UPDATE player_state SET energy=energy-%s, coins=coins+%s, onboarding_step=%s,
+               updated_at=NOW() WHERE user_id=%s RETURNING *""",
+            (stage["energy"], coins, next_onboarding_step, context.user_id),
         ).fetchone()
         updated_pet = conn.execute("SELECT * FROM pets WHERE id=%s", (pet["id"],)).fetchone()
     return {
@@ -775,7 +810,10 @@ def adventure(body: AdventurePayload, context: AuthContext = Depends(auth_contex
         "power": power,
         "growth": growth,
         "pet": pet_to_public(updated_pet),
-        "player": {"coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"]},
+        "player": {
+            "coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"],
+            "onboardingStep": player["onboarding_step"],
+        },
     }
 
 
@@ -830,11 +868,19 @@ def battle_action(body: BattleActionPayload, context: AuthContext = Depends(auth
                     if not pet:
                         raise HTTPException(404, "出战宠物不存在")
                     growth = grant_pet_experience(conn, pet["id"], xp)
-                    player = conn.execute("UPDATE player_state SET coins=coins+%s, updated_at=NOW() WHERE user_id=%s RETURNING *", (coins, context.user_id)).fetchone()
+                    player = conn.execute(
+                        """UPDATE player_state SET coins=coins+%s,
+                           onboarding_step=CASE WHEN onboarding_step='first_battle' THEN 'complete' ELSE onboarding_step END,
+                           updated_at=NOW() WHERE user_id=%s RETURNING *""",
+                        (coins, context.user_id),
+                    ).fetchone()
                     updated_pet = conn.execute("SELECT * FROM pets WHERE id=%s", (pet["id"],)).fetchone()
                     reward = {
                         "coins": coins, "growth": growth, "pet": pet_to_public(updated_pet),
-                        "player": {"coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"]},
+                        "player": {
+                            "coins": player["coins"], "tickets": player["tickets"], "energy": player["energy"],
+                            "onboardingStep": player["onboarding_step"],
+                        },
                     }
                     conn.execute("INSERT INTO battle_settlements (battle_id, user_id, reward) VALUES (%s, %s, %s::jsonb)", (body.battleId, context.user_id, json.dumps(reward, ensure_ascii=False)))
             state["reward"] = reward
